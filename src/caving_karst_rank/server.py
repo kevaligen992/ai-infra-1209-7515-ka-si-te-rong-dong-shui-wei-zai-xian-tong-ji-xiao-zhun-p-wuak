@@ -31,6 +31,8 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/rank/score", "summary": "Batch-invariant passage scoring and OOD gating"},
     {"method": "POST", "path": "/api/v1/mix/allocate", "summary": "Hamilton morphology quota and sliding-window mix"},
     {"method": "POST", "path": "/api/v1/rerank", "summary": "End-to-end karst ranking, flood exclusion, and mixing"},
+    {"method": "POST", "path": "/api/v1/rerank/batch", "summary": "Multi-team batch ranking with per-team emit gating"},
+    {"method": "POST", "path": "/api/v1/hydro/report", "summary": "Merge late-arriving water-level reports into cave corpus"},
     {"method": "GET", "path": "/api/v1/policy", "summary": "Read active karst policy version and revision list"},
     {"method": "POST", "path": "/api/v1/policy/publish", "summary": "Publish updated policy with optimistic version lock"},
     {"method": "POST", "path": "/api/v1/policy/rollback", "summary": "Rollback policy to prior version"},
@@ -209,6 +211,25 @@ def _make_handler(pipeline: KarstRankPipeline) -> type[BaseHTTPRequestHandler]:
                     brief_raw = body.get("brief") if isinstance(body.get("brief"), dict) else body
                     caves_raw = body.get("candidates") if isinstance(body.get("candidates"), list) else None
                     result = pipeline.run_ranking(brief_raw, raw_caves=caves_raw)
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path == "/api/v1/rerank/batch":
+                    briefs_raw = body.get("briefs")
+                    if not isinstance(briefs_raw, list) or not briefs_raw:
+                        raise RankerInputError("MISSING_BRIEFS", "briefs must be a non-empty list")
+                    caves_raw = body.get("candidates") if isinstance(body.get("candidates"), list) else None
+                    result = pipeline.run_batch_ranking(briefs_raw, raw_caves=caves_raw)
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+
+                if path == "/api/v1/hydro/report":
+                    reports_raw = body.get("reports", body.get("report"))
+                    if reports_raw is None and "cave_id" in body:
+                        reports_raw = body
+                    if not isinstance(reports_raw, (list, dict)):
+                        raise HydroNormError("MISSING_HYDRO_REPORTS", "reports must be a list or object")
+                    result = pipeline.apply_water_level_reports(reports_raw)
                     self._send_json(HTTPStatus.OK, result)
                     return
 

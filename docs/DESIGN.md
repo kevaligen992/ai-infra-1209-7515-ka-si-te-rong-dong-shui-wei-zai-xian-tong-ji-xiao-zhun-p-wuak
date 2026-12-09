@@ -28,11 +28,18 @@
 | 异常/极端水文洞道触发高置信误放行 | 未校准分数对分布外探洞环境输出虚高概率 | 温度缩放校准降低 ECE，结合 Helmholtz 自由能阈值对分布外候选标记拒判 | `src/caving_karst_rank/passage_match_ranker/service.py` | `tests/test_passage_match_ranker.py::TestPassageMatchRanker::test_temperature_calibration_and_ood_rejection` |
 | 单条请求与补齐批次混排结果漂移 | 动态 Padding 参与归约污染有效溶洞特征与排序分 | 推理期锁定全局水文统计量并沿打分层逐位透传有效 `mask`，补齐槽位彻底隔离 | `src/caving_karst_rank/passage_match_ranker/service.py` | `tests/test_passage_match_ranker.py::TestPassageMatchRanker::test_batch_invariance_single_vs_padded_batch8` |
 | 策略换版或回滚后下游继续命中旧缓存 | 新涨水缓冲时间或形态上限已生效，排序或日志却返回旧结果 | 策略发布/回滚即时生成新 `config_hash` 并同步清空评分、涨水重排与日志模块缓存 | `src/caving_karst_rank/karst_policy_vault/service.py` | `tests/test_karst_policy_vault.py::TestKarstPolicyVault::test_publish_rollback_invalidates_downstream_caches` |
+| 补报水位后重试仍命中旧排位 | 评分/涨水缓存仅以 `config_hash` 与洞号列表为键，水文载荷变化不可见 | 缓存键纳入简报内容、候选水文载荷与 Welford 快照指纹（内容寻址），晚到水位自动触发重评并反映到安全分与最终排位 | `src/caving_karst_rank/passage_match_ranker/service.py`、`src/caving_karst_rank/flood_surge_rerank/service.py`、`src/caving_karst_rank/pipeline.py` | `tests/test_team_batch_ranking.py::TestLateWaterLevelRetry` |
+| 并发回滚时失效策略仍发出排程 | 读快照与发排程之间存在时间窗，回滚插入后旧策略结果仍落账 | 发排程（日志落账/返回）在 `BEGIN IMMEDIATE` 事务内核验 `expected_version == active_version`，失配即弃单并按新策略有界重算，仍失败则标记 `emitted=false` 不阻塞他队 | `src/caving_karst_rank/karst_wal_db.py`、`src/caving_karst_rank/pipeline.py` | `tests/test_team_batch_ranking.py::TestRollbackEmitGating` |
+| 多队合报候选乱序或夹空位 | 合批处理与逐队办理的得分/排位漂移，或填充槽污染有效候选 | 候选构建丢弃 `None` 空位并按 `cave_id` 规范化排序，评分逐候选隔离、输出确定性排序；合报逐队流式处理，单队异常隔离 | `src/caving_karst_rank/pipeline.py`、`src/caving_karst_rank/passage_match_ranker/service.py` | `tests/test_team_batch_ranking.py::TestBatchVsSingleConsistency` |
+| 千队合报峰值内存膨胀 | 合批物化全部队伍的中间结构，内存随队数线性超支 | `iter_batch_ranking` 逐队即产即抛，峰值内存不超过逐队收齐结果两倍 | `src/caving_karst_rank/pipeline.py` | `tests/test_team_batch_ranking.py::TestBatchMemoryBound` |
 
 ## 4. 核心一致性与工程不变式
 - **版本单调与传播一致性**：`karst_policy_versions` 版本号严格单调递增，每次发布或回滚生成确定性 SHA-256 `config_hash`，并触发 `passage_match_ranker`、`flood_surge_rerank` 与 `cavern_rank_journal` 的缓存清除，确保新旧策略绝不混用。
+- **发排程门禁不变式**：排程落账与策略版本核验在同一 `BEGIN IMMEDIATE` 事务内提交；核验失败的结果一律弃单并按新策略有界重算，批处理中无法出单的队伍以 `emitted=false` 隔离，其余队伍照常按时出单。
+- **内容寻址缓存不变式**：评分与涨水缓存键绑定简报内容、候选水文载荷、涨水窗与 Welford 快照指纹；补报水位或涨水窗到达后，任何重试都不会命中失效缓存。
 - **配额守恒与形态打散不变式**：形态配额分配严格满足 `sum(allocated_slots.values()) == requested_slots`，任意相邻窗口 `W` 内同形态溶洞不超过窗口上限。
-- **批不变性与数值精度不变式**：`batch=1` 逐条推理与包含无效填充槽位的 `batch=8` 拼批推理在所有有效候选上分差 `< 1e-6`；`±500` 极端 Logits 相对 50 位 `Decimal` 参考值误差 `< 1e-6`。
+- **批不变性与数值精度不变式**：`batch=1` 逐条推理与包含无效填充槽位的 `batch=8` 拼批推理在所有有效候选上分差 `< 1e-6`；候选乱序或夹空位时各队得分与排位与逐队办理一致；`±500` 极端 Logits 相对 50 位 `Decimal` 参考值误差 `< 1e-6`。
+- **合报内存有界不变式**：多队合报逐队流式处理，千队合报峰值内存不超过逐队收齐结果峰值的两倍。
 - **审计链与不可写路径退化不变式**：日志表每条记录满足 `prev_hash[n] == entry_hash[n-1]`；当持久化路径父目录为只读阻塞文件时，存储层自动退化至内存 WAL 或临时兜底库并返回明确退化状态码。
 
 ## 5. 当前范围与运行边界

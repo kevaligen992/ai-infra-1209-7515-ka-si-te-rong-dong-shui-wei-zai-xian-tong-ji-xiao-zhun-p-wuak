@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 from decimal import Decimal, localcontext
 from typing import Sequence
@@ -64,8 +65,53 @@ def decimal_logsumexp_oracle(values: Sequence[float], precision: int = 50) -> fl
         return float(m + exp_sum.ln())
 
 
+def _brief_fingerprint(brief: ExpeditionBrief) -> str:
+    """Content fingerprint of every brief field that can move a score."""
+    material = (
+        brief.brief_id,
+        brief.srt_level,
+        brief.waterproof_grade,
+        tuple(brief.preferred_morphologies),
+        brief.headcount,
+        float(brief.max_vertical_m),
+    )
+    return hashlib.sha256(repr(material).encode("utf-8")).hexdigest()
+
+
+def _candidates_fingerprint(candidates: Sequence[PassageCandidate]) -> str:
+    """Order-invariant fingerprint over scoring-relevant candidate fields incl. hydro readings."""
+    items = sorted(
+        (
+            c.cave_id,
+            c.morphology,
+            c.required_srt,
+            c.required_waterproof,
+            c.max_team_size,
+            float(c.vertical_depth_m),
+            float(c.base_match_logit),
+            c.hydro.as_tuple(),
+        )
+        for c in candidates
+    )
+    return hashlib.sha256(repr(tuple(items)).encode("utf-8")).hexdigest()
+
+
+def _snapshot_fingerprint(snapshot: HydroStatsSnapshot) -> str:
+    """Fingerprint of the locked Welford statistics so refits never serve stale scores."""
+    material = tuple(
+        (
+            name,
+            snapshot.channels[name].count,
+            snapshot.channels[name].mean,
+            snapshot.channels[name].m2,
+        )
+        for name in sorted(snapshot.channels)
+    )
+    return hashlib.sha256(repr((snapshot.eps, snapshot.clip_limit, material)).encode("utf-8")).hexdigest()
+
+
 class PassageMatchRankerService:
-    """Batch-invariant ranker with config_hash-keyed cache and OOD free-energy gating."""
+    """Batch-invariant ranker with content-addressed cache and OOD free-energy gating."""
 
     def __init__(self) -> None:
         self._hydro_service = SiphonWelfordNormService()
@@ -175,11 +221,17 @@ class PassageMatchRankerService:
         hydro_snapshot: HydroStatsSnapshot,
         config: RankerConfig,
     ) -> BatchScoreItem:
-        """Score one expedition request (batch=1) with config_hash caching."""
+        """Score one expedition request (batch=1) with content-addressed caching.
+
+        The cache key binds the policy config_hash, the brief content, the full
+        candidate/hydro payload, and the locked Welford snapshot, so late-arriving
+        water-level reports always trigger a fresh score instead of a stale hit.
+        """
         cache_key = (
             config.config_hash,
-            brief.brief_id,
-            tuple(c.cave_id for c in candidates),
+            _brief_fingerprint(brief),
+            _candidates_fingerprint(candidates),
+            _snapshot_fingerprint(hydro_snapshot),
         )
         if cache_key in self._cache:
             cached = self._cache[cache_key]
@@ -201,6 +253,7 @@ class PassageMatchRankerService:
                 scored.append(res)
 
         scored.sort(key=lambda item: (-item.calibrated_score, item.cave_id))
+        ood_list.sort(key=lambda item: (-item.calibrated_score, item.cave_id))
         item = BatchScoreItem(
             batch_index=0,
             config_hash=config.config_hash,

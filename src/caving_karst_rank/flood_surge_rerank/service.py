@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Sequence
@@ -62,6 +64,29 @@ def build_hazard_window(cave_id: str, raw_window: dict[str, Any]) -> FloodHazard
     )
 
 
+def _canonical_json(payload: Any) -> str:
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+
+
+def _candidates_fingerprint(candidates: Sequence[FloodRerankCandidate]) -> str:
+    """Order-invariant fingerprint binding scores, morphology, and flood windows per cave."""
+    items = sorted(
+        (
+            c.cave_id,
+            c.morphology,
+            float(c.base_score),
+            _canonical_json(list(c.flood_windows)),
+        )
+        for c in candidates
+    )
+    return hashlib.sha256(repr(tuple(items)).encode("utf-8")).hexdigest()
+
+
+def _blackouts_fingerprint(global_blackouts: Sequence[dict[str, Any]]) -> str:
+    """Fingerprint of global blackout windows so late-arriving alerts bust the cache."""
+    return hashlib.sha256(_canonical_json(list(global_blackouts)).encode("utf-8")).hexdigest()
+
+
 class FloodSurgeRerankService:
     """Filters half-open [start, end) surge windows and reranks routes by surge proximity."""
 
@@ -105,7 +130,8 @@ class FloodSurgeRerankService:
             config_hash,
             target_utc,
             pre_surge_buffer_minutes,
-            tuple(c.cave_id for c in candidates),
+            _candidates_fingerprint(candidates),
+            _blackouts_fingerprint(global_blackouts),
         )
         if cache_key in self._cache:
             cached = self._cache[cache_key]
@@ -185,6 +211,8 @@ class FloodSurgeRerankService:
             )
 
         surviving.sort(key=lambda item: (-item.time_adjusted_score, item.cave_id))
+        excluded.sort(key=lambda item: (item.cave_id, item.window_id))
+        conflicts.sort(key=lambda item: (item.cave_id, item.first_window_id, item.second_window_id))
         result = FloodRerankResult(
             config_hash=config_hash,
             target_entry_utc=target_utc,

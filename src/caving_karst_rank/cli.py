@@ -35,6 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     rerank_p.add_argument("--target-time", default=None, help="ISO-8601 entry timestamp")
     rerank_p.add_argument("--caves-file", default=None, help="Optional JSON file of candidate caves")
 
+    batch_p = sub.add_parser("batch", help="Rank multiple teams (合报) with per-team emit gating")
+    batch_p.add_argument("--briefs-file", required=True, help="JSON file containing a list of brief payloads")
+    batch_p.add_argument("--caves-file", default=None, help="Optional shared JSON file of candidate caves")
+
     policy_p = sub.add_parser("policy", help="Inspect or update versioned karst ranking policies")
     policy_sub = policy_p.add_subparsers(dest="policy_action", required=True)
     policy_sub.add_parser("show", help="Show active policy version and config_hash")
@@ -86,6 +90,12 @@ def main(argv: list[str] | None = None) -> int:
                 "target_entry_time": args.target_time,
             }
             _emit_json(pipeline.run_ranking(payload, raw_caves=caves))
+            return 0
+
+        if args.command == "batch":
+            briefs = load_json_file(args.briefs_file)
+            caves = load_json_file(args.caves_file) if args.caves_file else None
+            _emit_json(pipeline.run_batch_ranking(briefs, raw_caves=caves))
             return 0
 
         if args.command == "policy":

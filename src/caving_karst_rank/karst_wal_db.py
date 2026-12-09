@@ -224,6 +224,20 @@ class KarstWalStore:
             row = cur.fetchone()
             return self._row_to_policy(row) if row is not None else None
 
+    def get_active_version(self) -> int:
+        """Return the currently active policy version (0 when no policy exists)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT active_version FROM karst_policy_state WHERE slot = 1"
+            ).fetchone()
+            return int(row["active_version"]) if row is not None else 0
+
+    def assert_active_version(self, expected_version: int) -> None:
+        """Raise KarstVersionConflictError when the active version moved since the read."""
+        actual = self.get_active_version()
+        if actual != expected_version:
+            raise KarstVersionConflictError(expected_version, actual)
+
     def list_policy_revisions(self) -> list[PolicyRevisionRow]:
         with self._lock:
             cur = self._conn.execute(
@@ -364,33 +378,73 @@ class KarstWalStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
-                last_row = self._conn.execute(
-                    "SELECT entry_hash FROM karst_rank_journal ORDER BY seq_id DESC LIMIT 1"
-                ).fetchone()
-                prev_hash = str(last_row["entry_hash"]) if last_row is not None else ("0" * 64)
-                now = _utc_now_iso()
-                payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-                digest_material = f"{prev_hash}|{request_id}|{config_hash}|{now}|{payload_json}"
-                entry_hash = hashlib.sha256(digest_material.encode("utf-8")).hexdigest()
-                cur = self._conn.execute(
-                    "INSERT INTO karst_rank_journal(request_id, config_hash, prev_hash, entry_hash, payload_json, created_utc) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    (request_id, config_hash, prev_hash, entry_hash, payload_json, now),
-                )
-                seq_id = int(cur.lastrowid)
+                row = self._insert_journal_row_locked(request_id, config_hash, payload)
                 self._conn.execute("COMMIT;")
-                return JournalRecordRow(
-                    seq_id=seq_id,
-                    request_id=request_id,
-                    config_hash=config_hash,
-                    prev_hash=prev_hash,
-                    entry_hash=entry_hash,
-                    payload_json=payload_json,
-                    created_utc=now,
-                )
+                return row
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+
+    def append_journal_entry_if_active(
+        self,
+        request_id: str,
+        config_hash: str,
+        payload: dict[str, Any],
+        expected_version: int,
+    ) -> JournalRecordRow:
+        """Atomically verify the active policy version and append the journal record.
+
+        The version check and the hash-chained insert commit inside one
+        BEGIN IMMEDIATE transaction, so a concurrent publish/rollback cannot
+        interleave: either the schedule is emitted under a still-active policy,
+        or KarstVersionConflictError is raised and nothing is persisted.
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                state_row = self._conn.execute(
+                    "SELECT active_version FROM karst_policy_state WHERE slot = 1"
+                ).fetchone()
+                active_version = int(state_row["active_version"]) if state_row is not None else 0
+                if active_version != expected_version:
+                    raise KarstVersionConflictError(expected_version, active_version)
+                row = self._insert_journal_row_locked(request_id, config_hash, payload)
+                self._conn.execute("COMMIT;")
+                return row
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def _insert_journal_row_locked(
+        self,
+        request_id: str,
+        config_hash: str,
+        payload: dict[str, Any],
+    ) -> JournalRecordRow:
+        """Insert one hash-chained journal row; caller must hold the lock inside a transaction."""
+        last_row = self._conn.execute(
+            "SELECT entry_hash FROM karst_rank_journal ORDER BY seq_id DESC LIMIT 1"
+        ).fetchone()
+        prev_hash = str(last_row["entry_hash"]) if last_row is not None else ("0" * 64)
+        now = _utc_now_iso()
+        payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        digest_material = f"{prev_hash}|{request_id}|{config_hash}|{now}|{payload_json}"
+        entry_hash = hashlib.sha256(digest_material.encode("utf-8")).hexdigest()
+        cur = self._conn.execute(
+            "INSERT INTO karst_rank_journal(request_id, config_hash, prev_hash, entry_hash, payload_json, created_utc) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (request_id, config_hash, prev_hash, entry_hash, payload_json, now),
+        )
+        seq_id = int(cur.lastrowid)
+        return JournalRecordRow(
+            seq_id=seq_id,
+            request_id=request_id,
+            config_hash=config_hash,
+            prev_hash=prev_hash,
+            entry_hash=entry_hash,
+            payload_json=payload_json,
+            created_utc=now,
+        )
 
     def fetch_journal_entries(self, limit: int = 100) -> list[JournalRecordRow]:
         with self._lock:

@@ -94,6 +94,29 @@ class CavernRankJournalService:
         self._snapshot_cache.clear()
         return JournalEntry.from_wal_row(row)
 
+    def record_run_if_active(
+        self,
+        request_id: str,
+        config_hash: str,
+        payload: dict[str, Any],
+        expected_version: int,
+    ) -> JournalEntry:
+        """Record a run only when the expected policy version is still active.
+
+        The version check and the hash-chained append commit atomically, so a
+        schedule computed under an invalidated policy is never emitted.
+        """
+        if not request_id or not str(request_id).strip():
+            raise JournalStorageError("EMPTY_REQUEST_ID", "request_id cannot be empty")
+        row: JournalRecordRow = self._store.append_journal_entry_if_active(
+            request_id=str(request_id).strip(),
+            config_hash=config_hash,
+            payload=payload,
+            expected_version=expected_version,
+        )
+        self._snapshot_cache.clear()
+        return JournalEntry.from_wal_row(row)
+
     def list_entries(self, limit: int = 100) -> list[JournalEntry]:
         rows = self._store.fetch_journal_entries(limit=limit)
         return [JournalEntry.from_wal_row(r) for r in rows]

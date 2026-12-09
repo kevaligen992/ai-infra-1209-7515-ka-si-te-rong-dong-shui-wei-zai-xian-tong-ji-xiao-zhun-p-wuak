@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Iterator, Sequence
 
 from caving_karst_rank.caver_pref_prep import CaverPrefPrepService, ExpeditionBrief
 from caving_karst_rank.cavern_rank_journal import CavernRankJournalService
@@ -20,7 +20,7 @@ from caving_karst_rank.karst_policy_vault import (
     RollbackPolicyRequest,
 )
 from caving_karst_rank.karst_ranking_eval import EvalCase, KarstRankingEvalService
-from caving_karst_rank.karst_wal_db import KarstWalStore
+from caving_karst_rank.karst_wal_db import KarstVersionConflictError, KarstWalStore
 from caving_karst_rank.morph_div_mix import (
     MorphDivMixService,
     MorphQuotaPolicy,
@@ -31,7 +31,11 @@ from caving_karst_rank.passage_match_ranker import (
     PassageMatchRankerService,
     RankerConfig,
 )
-from caving_karst_rank.siphon_welford_norm import HydroVector, SiphonWelfordNormService
+from caving_karst_rank.siphon_welford_norm import (
+    HYDRO_FEATURE_NAMES,
+    HydroVector,
+    SiphonWelfordNormService,
+)
 
 
 def _project_root() -> Path:
@@ -83,19 +87,133 @@ class KarstRankPipeline:
     def active_policy(self) -> PolicySnapshot:
         return self.policy_vault.get_active()
 
-    def build_candidates(self, raw_caves: list[dict[str, Any]] | None = None) -> list[PassageCandidate]:
+    def build_candidates(self, raw_caves: list[dict[str, Any] | None] | None = None) -> list[PassageCandidate]:
+        """Build candidates from raw dicts, dropping padding slots and canonicalizing order.
+
+        None entries are treated as padded placeholder slots and skipped, and the
+        surviving candidates are sorted by cave_id so that Welford snapshot fitting
+        and downstream caches are invariant to input ordering (乱序/夹空位一致).
+        """
         source = raw_caves if raw_caves is not None else self._default_caves
-        return [PassageCandidate.from_dict(item) for item in source]
+        candidates = [PassageCandidate.from_dict(item) for item in source if item is not None]
+        candidates.sort(key=lambda c: c.cave_id)
+        return candidates
+
+    def apply_water_level_reports(
+        self,
+        reports: dict[str, Any] | Sequence[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Merge late-arriving water-level reports into the default cave corpus.
+
+        Each report carries a cave_id plus either a nested "hydro" object or flat
+        hydro channel keys (and optionally replacement "flood_windows"). Because
+        the ranker and flood caches are content-addressed, the very next ranking
+        retry observes the supplemented readings in safety scores and final ranks.
+        """
+        if isinstance(reports, dict):
+            report_list: list[dict[str, Any]] = [reports]
+        else:
+            report_list = [r for r in reports if isinstance(r, dict)]
+
+        by_id = {
+            str(c.get("cave_id", "")): c
+            for c in self._default_caves
+            if isinstance(c, dict) and c.get("cave_id")
+        }
+        updated: list[str] = []
+        missing: list[str] = []
+        for rep in report_list:
+            cave_id = str(rep.get("cave_id", "")).strip()
+            target = by_id.get(cave_id)
+            if not cave_id or target is None:
+                missing.append(cave_id)
+                continue
+            hydro_patch = rep.get("hydro") if isinstance(rep.get("hydro"), dict) else {
+                name: rep[name] for name in HYDRO_FEATURE_NAMES if name in rep
+            }
+            if hydro_patch:
+                merged = dict(target.get("hydro") or {})
+                merged.update(hydro_patch)
+                target["hydro"] = merged
+            if isinstance(rep.get("flood_windows"), list):
+                target["flood_windows"] = list(rep["flood_windows"])
+            updated.append(cave_id)
+        return {
+            "ok": True,
+            "service": "caving_karst_rank",
+            "updated": updated,
+            "missing": missing,
+        }
 
     def run_ranking(
         self,
         brief_payload: dict[str, Any],
-        raw_caves: list[dict[str, Any]] | None = None,
+        raw_caves: list[dict[str, Any] | None] | None = None,
         record_journal: bool = True,
+        max_policy_retries: int = 3,
     ) -> dict[str, Any]:
+        """Rank one team and emit the schedule only under a still-active policy.
+
+        The schedule is computed against the active policy snapshot, then the
+        emit (journal append / return) is gated on that version still being
+        active. A concurrent publish/rollback invalidates the snapshot mid-run:
+        the stale schedule is discarded and recomputed under the fresh policy,
+        up to max_policy_retries, after which KarstVersionConflictError is raised.
+        """
+        candidates = self.build_candidates(raw_caves) if raw_caves is not None else None
+        return self._run_ranking_gated(
+            brief_payload,
+            candidates=candidates,
+            record_journal=record_journal,
+            max_policy_retries=max_policy_retries,
+        )
+
+    def _run_ranking_gated(
+        self,
+        brief_payload: dict[str, Any],
+        candidates: list[PassageCandidate] | None,
+        record_journal: bool,
+        max_policy_retries: int,
+    ) -> dict[str, Any]:
+        attempt = 0
+        while True:
+            policy_snap = self.active_policy()
+            output, journal_payload, brief = self._compute_ranking(
+                brief_payload, policy_snap, candidates=candidates
+            )
+            try:
+                if record_journal:
+                    entry = self.journal_service.record_run_if_active(
+                        request_id=brief.brief_id,
+                        config_hash=policy_snap.config_hash,
+                        payload=journal_payload,
+                        expected_version=policy_snap.version,
+                    )
+                else:
+                    self.store.assert_active_version(policy_snap.version)
+            except KarstVersionConflictError:
+                attempt += 1
+                if attempt > max_policy_retries:
+                    raise
+                continue
+            if record_journal:
+                output["journal_entry"] = {
+                    "seq_id": entry.seq_id,
+                    "entry_hash": entry.entry_hash,
+                    "prev_hash": entry.prev_hash,
+                }
+            return output
+
+    def _compute_ranking(
+        self,
+        brief_payload: dict[str, Any],
+        policy_snap: PolicySnapshot,
+        candidates: list[PassageCandidate] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any], ExpeditionBrief]:
+        """Compute one team's schedule under the given policy snapshot (no emit)."""
         brief: ExpeditionBrief = self.prep_service.parse(brief_payload)
-        candidates = self.build_candidates(raw_caves)
-        policy_snap = self.active_policy()
+        if candidates is None:
+            candidates = self.build_candidates()
         policy_cfg = policy_snap.payload
 
         hydro_vectors: list[HydroVector] = [c.hydro for c in candidates]
@@ -191,25 +309,89 @@ class KarstRankPipeline:
             "overlap_conflicts": [cf.to_dict() for cf in flood_result.overlap_conflicts],
             "rejected_ood": [ood.to_dict() for ood in scored_batch.rejected_ood],
         }
+        journal_payload = {
+            "brief_id": brief.brief_id,
+            "target_entry_utc": brief.target_entry_utc,
+            "final_cave_ids": [row["cave_id"] for row in final_schedule],
+            "excluded_cave_ids": [ex.cave_id for ex in flood_result.excluded],
+            "ood_cave_ids": [ood.cave_id for ood in scored_batch.rejected_ood],
+        }
+        return output, journal_payload, brief
 
-        if record_journal:
-            entry = self.journal_service.record_run(
-                request_id=brief.brief_id,
-                config_hash=policy_snap.config_hash,
-                payload={
-                    "brief_id": brief.brief_id,
-                    "target_entry_utc": brief.target_entry_utc,
-                    "final_cave_ids": [row["cave_id"] for row in final_schedule],
-                    "excluded_cave_ids": [ex.cave_id for ex in flood_result.excluded],
-                    "ood_cave_ids": [ood.cave_id for ood in scored_batch.rejected_ood],
-                },
+    def iter_batch_ranking(
+        self,
+        brief_payloads: Iterable[dict[str, Any]],
+        raw_caves: list[dict[str, Any] | None] | None = None,
+        record_journal: bool = True,
+        max_policy_retries: int = 3,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream per-team ranking results for a multi-team batch report (多队合报).
+
+        Teams are processed strictly one at a time and yielded immediately, so
+        peak memory stays proportional to a single team's working set plus the
+        collected outputs. Each team is emitted only under a still-active policy;
+        teams caught mid-rollback are recomputed under the fresh policy, and a
+        team that still cannot be emitted is flagged emitted=False without
+        blocking the remaining teams.
+        """
+        shared_candidates = self.build_candidates(raw_caves) if raw_caves is not None else None
+        for index, payload in enumerate(brief_payloads):
+            candidates = shared_candidates
+            if isinstance(payload, dict) and payload.get("candidates") is not None:
+                candidates = self.build_candidates(payload.get("candidates"))
+            try:
+                output = self._run_ranking_gated(
+                    payload,
+                    candidates=candidates,
+                    record_journal=record_journal,
+                    max_policy_retries=max_policy_retries,
+                )
+                output["batch_index"] = index
+                output["emitted"] = True
+                yield output
+            except Exception as exc:
+                brief_id = str(payload.get("brief_id", "")) if isinstance(payload, dict) else ""
+                error: dict[str, Any] = {
+                    "code": str(getattr(exc, "code", type(exc).__name__)),
+                    "message": str(exc),
+                }
+                if isinstance(exc, KarstVersionConflictError):
+                    error["expected_version"] = exc.expected_version
+                    error["actual_version"] = exc.actual_version
+                yield {
+                    "ok": False,
+                    "service": "caving_karst_rank",
+                    "batch_index": index,
+                    "brief_id": brief_id,
+                    "emitted": False,
+                    "error": error,
+                }
+
+    def run_batch_ranking(
+        self,
+        brief_payloads: Iterable[dict[str, Any]],
+        raw_caves: list[dict[str, Any] | None] | None = None,
+        record_journal: bool = True,
+        max_policy_retries: int = 3,
+    ) -> dict[str, Any]:
+        """Collect a multi-team batch report; each team's scores/ranks match solo runs."""
+        teams = list(
+            self.iter_batch_ranking(
+                brief_payloads,
+                raw_caves=raw_caves,
+                record_journal=record_journal,
+                max_policy_retries=max_policy_retries,
             )
-            output["journal_entry"] = {
-                "seq_id": entry.seq_id,
-                "entry_hash": entry.entry_hash,
-                "prev_hash": entry.prev_hash,
-            }
-        return output
+        )
+        emitted_count = sum(1 for team in teams if team.get("emitted"))
+        return {
+            "ok": True,
+            "service": "caving_karst_rank",
+            "team_count": len(teams),
+            "emitted_count": emitted_count,
+            "suppressed_count": len(teams) - emitted_count,
+            "teams": teams,
+        }
 
     def run_demo(self) -> dict[str, Any]:
         briefs = load_json_file("sample_data/dirty_leader_briefs.json")
